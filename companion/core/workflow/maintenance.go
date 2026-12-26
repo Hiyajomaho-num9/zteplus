@@ -20,9 +20,9 @@ func acquireMaintenance(ctx context.Context, tr Transport) (func(), error) {
 		return nil, errors.New("无法取得维护锁，请先核对其他维护操作是否完成。若上次维护意外中断，请核对状态后重启设备再试")
 	}
 	return sync.OnceFunc(func() {
-		c, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		c, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		_, _, _, _ = tr.Run(c, "rmdir "+path)
+		_, _, _, _ = runIdempotent(c, tr, "rmdir "+path, "释放维护锁")
 	}), nil
 }
 

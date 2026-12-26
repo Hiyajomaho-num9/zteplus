@@ -97,6 +97,7 @@ func DefaultDepsWithOptions(opts DepsOptions) workflow.Deps {
 			cli, err := telnet.Dial(ctx, telnet.Config{
 				Host:         r.HostOrDefault(),
 				Password:     r.TelnetPassword,
+				Timeout:      15 * time.Second,
 				DialTimeout:  3 * time.Second,
 				LoginTimeout: 10 * time.Second,
 			})

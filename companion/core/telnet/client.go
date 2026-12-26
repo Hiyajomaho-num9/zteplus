@@ -76,10 +76,11 @@ type Config struct {
 type Client struct {
 	cfg Config
 
-	mu     sync.Mutex
-	conn   net.Conn
-	reader *reader
-	closed bool
+	mu       sync.Mutex
+	conn     net.Conn
+	reader   *reader
+	closed   bool
+	poisoned bool
 }
 
 // Dial connects and logs in. It never performs any device write by itself.
@@ -169,7 +170,7 @@ func (c *Client) login(ctx context.Context) error {
 func (c *Client) send(s string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.conn == nil {
+	if c.closed || c.poisoned || c.conn == nil {
 		return ErrClosed
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(c.cfg.Timeout))
@@ -180,6 +181,24 @@ func (c *Client) send(s string) error {
 	return nil
 }
 
+// poison marks a desynchronized PTY session unusable and closes the underlying
+// socket immediately (without sending "exit") so subsequent commands fail fast
+// with ErrClosed rather than reading stale output from an in-flight command.
+func (c *Client) poison() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.poisoned = true
+	c.closed = true
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
 // Run executes one command and returns its stdout, stderr and exit code.
 //
 // A unique start/end sentinel plus an exit-status line make the parse immune to
@@ -188,9 +207,17 @@ func (c *Client) Run(ctx context.Context, command string) (stdout, stderr string
 	return c.runWithTimeout(ctx, command, c.cfg.Timeout)
 }
 
+// RunWithTimeout executes one command bounded by timeout (or a shorter ctx deadline).
+func (c *Client) RunWithTimeout(ctx context.Context, command string, timeout time.Duration) (stdout, stderr string, code int, err error) {
+	return c.runWithTimeout(ctx, command, timeout)
+}
+
 func (c *Client) runWithTimeout(ctx context.Context, command string, timeout time.Duration) (string, string, int, error) {
 	if timeout <= 0 {
 		timeout = c.cfg.Timeout
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", 1, err
 	}
 	token, err := randomToken()
 	if err != nil {
@@ -217,15 +244,25 @@ func (c *Client) runWithTimeout(ctx context.Context, command string, timeout tim
 		startMark, command, sep, rcMark,
 	)
 	if err := c.send(wrapped); err != nil {
+		if !errors.Is(err, ErrClosed) {
+			c.poison()
+		}
 		return "", "", 1, err
 	}
 
 	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
 	buf, err := c.reader.readUntil(ctx, deadline, func(b []byte) bool {
 		_, _, ok := findExitStatus(b, rcMark)
 		return ok
 	})
 	if err != nil {
+		// Once wrapped has been written into a raw Telnet PTY and we stop waiting
+		// early (timeout, EOF, cancellation, or socket error), the stream is no
+		// longer synchronized; tear it down so callers must open a clean session.
+		c.poison()
 		if errors.Is(err, ErrTimeout) {
 			return "", "", 1, fmt.Errorf("%w after %s", ErrTimeout, timeout)
 		}

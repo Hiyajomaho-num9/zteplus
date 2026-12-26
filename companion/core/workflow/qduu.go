@@ -1282,7 +1282,6 @@ func setupStaticARM64SSH(
 		return nil, err
 	}
 	rbTransport := write
-	var replacedWrite Transport
 	var verifyToClose Transport
 	sshCommitted := false
 	defer func() {
@@ -1293,9 +1292,6 @@ func setupStaticARM64SSH(
 		}
 		if verifyToClose != nil {
 			_ = verifyToClose.Close()
-		}
-		if replacedWrite != nil {
-			_ = replacedWrite.Close()
 		}
 	}()
 	dirOut, _, dirCode, _ := write.Run(ctx, "test -d "+SSH32Dir+" && echo yes || echo no")
@@ -1549,32 +1545,9 @@ func setupStaticARM64SSH(
 
 		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1"
 		if telnetBootstrapped {
-			if _, _, _, stopErr := write.Run(ctx, stopDropbearCmdForProfile(profile, false)); stopErr != nil && ctx.Err() == nil {
-				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
-				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-					if replacedWrite != nil {
-						_ = replacedWrite.Close()
-					}
-					write = fresh
-					rbTransport = fresh
-					replacedWrite = fresh
-					_, _, _, _ = write.Run(ctx, stopDropbearCmdForProfile(profile, false))
-				}
-			}
+			_, _, _, _ = runIdempotent(ctx, write, stopDropbearCmdForProfile(profile, false), "停止旧 Dropbear")
 		}
-		_, _, code, startErr := write.Run(ctx, startCmd)
-		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
-			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
-			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-				if replacedWrite != nil {
-					_ = replacedWrite.Close()
-				}
-				write = fresh
-				rbTransport = fresh
-				replacedWrite = fresh
-				_, _, code, startErr = write.Run(ctx, startCmd)
-			}
-		}
+		_, _, code, startErr := runIdempotent(ctx, write, startCmd, "启动 SSH")
 		if startErr != nil {
 			return failWithRollback(startErr)
 		} else if code != 0 {

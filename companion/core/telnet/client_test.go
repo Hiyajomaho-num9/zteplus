@@ -813,3 +813,44 @@ func TestRunBackgroundCommandOmitsIllegalAmpSemicolon(t *testing.T) {
 		t.Fatalf("wrapped command contains illegal POSIX '&;' syntax: %q", seen[0])
 	}
 }
+
+func TestRunTimeoutPoisonsSession(t *testing.T) {
+	s := newMockServer(t)
+	s.mu.Lock()
+	s.commands["echo alive"] = mockResult{stdout: "alive", code: 0}
+	s.mu.Unlock()
+	c := dialMock(t, s)
+
+	s.hang.Store(true)
+	_, _, _, err := c.RunWithTimeout(context.Background(), "hang", 250*time.Millisecond)
+	s.hang.Store(false)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first RunWithTimeout error = %v, want ErrTimeout", err)
+	}
+	// A timed-out PTY stream must be poisoned/closed so follow-up commands fail
+	// fast with ErrClosed instead of hanging or reading desynchronized output.
+	start := time.Now()
+	if _, _, _, err := c.Run(context.Background(), "echo alive"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("follow-up Run after timeout error = %v, want ErrClosed", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("follow-up Run after poison took %s, want immediate ErrClosed", elapsed)
+	}
+}
+
+func TestRunWithTimeoutHonorsShorterDuration(t *testing.T) {
+	s := newMockServer(t)
+	c := dialMock(t, s)
+	s.hang.Store(true)
+	defer s.hang.Store(false)
+
+	start := time.Now()
+	_, _, _, err := c.RunWithTimeout(context.Background(), "hang", 300*time.Millisecond)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("RunWithTimeout error = %v, want ErrTimeout", err)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("RunWithTimeout took %s, expected ~300ms (not default 3s)", elapsed)
+	}
+}

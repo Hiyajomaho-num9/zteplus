@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"zteplus-companion/core/sshclient"
-	"zteplus-companion/core/telnet"
 	"zteplus-companion/core/ztecfg"
 )
 
@@ -47,6 +46,7 @@ const (
 	liteMaxXZBytes         = 1_730_150 // 1.65 MiB cap blocks accidental ARM64 zteplus.xz uploads while keeping /status >= 2.50 MiB
 	liteMaxRawChunkBytes   = 256
 	liteMaxEscChunkBytes   = 512
+	liteHTTPPullMinBytes   = 2048 // small scripts/metadata (<= 2 KiB) write inline without opening a reverse HTTP port
 )
 
 // Test seams for 100% offline unit tests (never dial real routers).
@@ -1029,6 +1029,23 @@ func uploadFileLite(ctx context.Context, tr Transport, host, remotePath string, 
 }
 
 func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePath string, data []byte, perm uint32, fallbackBusyBox string) error {
+	rc := findTelnetReconnector(tr)
+	for attempt := 0; attempt <= resilientFileMaxRetries; attempt++ {
+		err := uploadFileLiteOnce(ctx, tr, host, remotePath, data, perm, fallbackBusyBox)
+		if err == nil || rc == nil || !isRecoverableTelnetErr(err) || ctx.Err() != nil {
+			return err
+		}
+		if attempt == resilientFileMaxRetries {
+			return err
+		}
+		if recErr := rc.reconnectForRetry(ctx, "续传 "+path.Base(remotePath), err); recErr != nil {
+			return recErr
+		}
+	}
+	return nil
+}
+
+func uploadFileLiteOnce(ctx context.Context, tr Transport, host, remotePath string, data []byte, perm uint32, fallbackBusyBox string) error {
 	if strings.HasPrefix(remotePath, LiteRoot+"/") {
 		if err := liteCheckUploadSpace(ctx, tr, len(data)); err != nil {
 			return err
@@ -1037,7 +1054,7 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 	if _, isSSH := tr.(*sshclient.Client); isSSH {
 		return tr.UploadBytes(ctx, remotePath, data, perm)
 	}
-	if _, isTelnet := tr.(*telnet.Client); !isTelnet {
+	if !isTelnetTransport(tr) {
 		if out, _, code, err := tr.Run(ctx, "command -v base64 >/dev/null 2>&1 && echo yes || echo no"); err == nil && code == 0 && strings.TrimSpace(out) == "yes" {
 			return tr.UploadBytes(ctx, remotePath, data, perm)
 		}
@@ -1053,17 +1070,29 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 
 	uploaded := false
 
-	// Fast path: one-shot ephemeral HTTP pull from router via curl.
-	if strings.TrimSpace(host) != "" && liteEphemeralServerHook != nil {
+	// Fast path: one-shot ephemeral HTTP pull from router via curl for larger
+	// payloads only. Small scripts/metadata (<= 2 KiB) write inline directly,
+	// avoiding unnecessary reverse-connect port/firewall exposure.
+	// Keep curl's --max-time strictly below Telnet's 15s command timeout so a
+	// blocked/stalled reverse connection never desynchronizes the Telnet PTY.
+	if len(data) >= liteHTTPPullMinBytes && strings.TrimSpace(host) != "" && liteEphemeralServerHook != nil {
 		if url, closeFn, srvErr := liteEphemeralServerHook(host, data); srvErr == nil && url != "" {
-			_, _, curlCode, curlErr := tr.Run(ctx, fmt.Sprintf("curl -sS --max-time 20 -o %s %s", shellQuote(tmp), shellQuote(url)))
+			_, _, curlCode, curlErr := tr.Run(ctx, fmt.Sprintf("curl -sS --connect-timeout 3 --max-time 8 -o %s %s", shellQuote(tmp), shellQuote(url)))
 			if closeFn != nil {
 				closeFn()
 			}
-			if curlErr == nil && curlCode == 0 {
+			if curlErr != nil {
+				if isRecoverableTelnetErr(curlErr) || ctx.Err() != nil {
+					return curlErr
+				}
+				_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+			} else if curlCode == 0 {
 				if vErr := verifyRemotePayloadWithBusyBox(ctx, tr, tmp, data, fallbackBusyBox); vErr == nil {
 					uploaded = true
 				} else {
+					if isRecoverableTelnetErr(vErr) || ctx.Err() != nil {
+						return vErr
+					}
 					_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
 				}
 			} else {
@@ -1089,7 +1118,9 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 		for _, chunk := range formatLitePrintfChunks(data) {
 			cmd := fmt.Sprintf("printf '%s' >> %s", chunk, shellQuote(tmp))
 			if _, _, code, err := tr.Run(ctx, cmd); err != nil {
-				_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+				if !isRecoverableTelnetErr(err) {
+					_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+				}
 				return err
 			} else if code != 0 {
 				_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
@@ -1097,14 +1128,18 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 			}
 		}
 		if err := verifyRemotePayloadWithBusyBox(ctx, tr, tmp, data, fallbackBusyBox); err != nil {
-			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+			if !isRecoverableTelnetErr(err) {
+				_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+			}
 			return err
 		}
 	}
 
 	if perm != 0 {
 		if _, _, code, err := tr.Run(ctx, fmt.Sprintf("chmod %04o %s", perm, shellQuote(tmp))); err != nil {
-			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+			if !isRecoverableTelnetErr(err) {
+				_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+			}
 			return err
 		} else if code != 0 {
 			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
@@ -1112,7 +1147,9 @@ func uploadFileLiteWithBusyBox(ctx context.Context, tr Transport, host, remotePa
 		}
 	}
 	if _, _, code, err := tr.Run(ctx, fmt.Sprintf("mv -f %s %s", shellQuote(tmp), shellQuote(remotePath))); err != nil {
-		_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+		if !isRecoverableTelnetErr(err) {
+			_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
+		}
 		return err
 	} else if code != 0 {
 		_, _, _, _ = tr.Run(ctx, "rm -f "+shellQuote(tmp))
@@ -1172,7 +1209,7 @@ func downloadFileLiteWithBusyBox(ctx context.Context, tr Transport, remotePath, 
 	if _, isSSH := tr.(*sshclient.Client); isSSH {
 		return tr.DownloadBytes(ctx, remotePath)
 	}
-	if _, isTelnet := tr.(*telnet.Client); !isTelnet {
+	if !isTelnetTransport(tr) {
 		if out, _, code, err := tr.Run(ctx, "command -v base64 >/dev/null 2>&1 && echo yes || echo no"); err == nil && code == 0 && strings.TrimSpace(out) == "yes" {
 			return tr.DownloadBytes(ctx, remotePath)
 		}
@@ -1565,7 +1602,7 @@ func setupSSHLiteCore(
 	defer func() { _ = write.Close() }()
 	// After SSH verification Telnet may be closed. Transfer lock cleanup
 	// to the verified SSH transport before closing either connection.
-	lockTransport := &struct{ Transport }{write}
+	lockTransport := &mutableTransport{Transport: write}
 	release, lockErr := acquireMaintenance(ctx, lockTransport)
 	if lockErr != nil {
 		return nil, lockErr
@@ -1782,10 +1819,10 @@ func setupSSHLiteCore(
 			return nil, err
 		}
 		if telnetBootstrapped {
-			_, _, _, _ = write.Run(ctx, stopLiteDropbearBody())
+			_, _, _, _ = runIdempotent(ctx, write, stopLiteDropbearBody(), "停止旧 Lite Dropbear")
 		}
-		_, _, _, _ = write.Run(ctx, "rm -f "+shellQuote(LiteRunDir+"/bin/dropbear")+" "+shellQuote(LiteRunDir+"/bin/.dropbear.md5"))
-		if _, _, code, err := write.Run(ctx, "/bin/sh "+liteSSHStartPath); err != nil {
+		_, _, _, _ = runIdempotent(ctx, write, "rm -f "+shellQuote(LiteRunDir+"/bin/dropbear")+" "+shellQuote(LiteRunDir+"/bin/.dropbear.md5"), "清理临时 Dropbear")
+		if _, _, code, err := runIdempotent(ctx, write, "/bin/sh "+liteSSHStartPath, "启动 Lite SSH"); err != nil {
 			cleanupFailedDeploy()
 			return nil, err
 		} else if code != 0 {
@@ -1970,7 +2007,7 @@ func tryLiteSSHFastPath(ctx context.Context, write Transport, deps Deps, probeRe
 
 func uploadLiteSSHTree(ctx context.Context, tr Transport, host string, dropbearXZ []byte, authorizedLine string, replaceAllKeys bool) error {
 	for _, dir := range []string{LiteDir, LiteSSHDir, LiteBinDir, LiteHookDir, LiteHookDir + "/bin"} {
-		if _, _, code, err := tr.Run(ctx, "mkdir -p "+dir); err != nil {
+		if _, _, code, err := runIdempotent(ctx, tr, "mkdir -p "+dir, "创建目录 "+dir); err != nil {
 			return err
 		} else if code != 0 {
 			return fmt.Errorf("workflow: 无法创建 %s（rc=%d）", dir, code)
@@ -2010,13 +2047,13 @@ func uploadLiteSSHTree(ctx context.Context, tr Transport, host string, dropbearX
 			return fmt.Errorf("workflow: 上传 %s 失败: %w", f.path, err)
 		}
 	}
-	if _, _, code, err := tr.Run(ctx, fmt.Sprintf(
+	if _, _, code, err := runIdempotent(ctx, tr, fmt.Sprintf(
 		"chmod 0700 %s && chmod 0600 %s && chmod 0755 %s %s %s %s %s %s && sync",
 		LiteSSHDir, liteAuthorizedKeysPath,
 		liteSSHStartPath, liteSSHStopPath,
 		liteMasterStartPath, liteMasterStopPath,
 		LiteHookDir+"/start.sh", LiteHookDir+"/stop.sh",
-	)); err != nil || code != 0 {
+	), "设置 Lite SSH 权限"); err != nil || code != 0 {
 		return fmt.Errorf("workflow: 设置 Lite SSH 权限失败")
 	}
 	return nil

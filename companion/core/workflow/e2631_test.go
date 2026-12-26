@@ -249,11 +249,14 @@ func (s *liteFakeShell) Run(_ context.Context, cmd string) (string, string, int,
 	case strings.Contains(cmd, "df -k '/status'"):
 		return fmt.Sprintf("Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/mtdblock9 10240 %d %d 40%% /status\n",
 			10240-s.statusFreeKB, s.statusFreeKB), "", 0, nil
-	case strings.HasPrefix(cmd, "curl -sS --max-time 20 -o "):
+	case strings.HasPrefix(cmd, "curl -sS ") && strings.Contains(cmd, " -o '"):
 		if s.failCurl {
 			return "", "curl failed", 7, nil
 		}
-		rest := strings.TrimPrefix(cmd, "curl -sS --max-time 20 -o '")
+		_, rest, ok := strings.Cut(cmd, " -o '")
+		if !ok {
+			return "", "bad curl cmd", 1, nil
+		}
 		idx := strings.Index(rest, "' '")
 		if idx < 0 {
 			return "", "bad curl cmd", 1, nil
@@ -429,7 +432,7 @@ func TestUploadFileLiteHTTPPullAndPrintfFallback(t *testing.T) {
 	defer func() { liteEphemeralServerHook = origHook }()
 
 	binaryPayload := []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, '\n', '\r', '\'', '"', '%', '\\', '$', '`', ' ', ';', '&', '|', 0xff, 0x01}
-	binaryPayload = append(binaryPayload, bytes.Repeat([]byte("ARM5_LITE_BINARY_DATA_12345%s'\"\\"), 16)...)
+	binaryPayload = append(binaryPayload, bytes.Repeat([]byte("ARM5_LITE_BINARY_DATA_12345%s'\"\\"), 80)...)
 
 	t.Run("http_pull_fast_path", func(t *testing.T) {
 		liteEphemeralServerHook = makeLoopbackHTTPPullHook(t)
@@ -440,8 +443,8 @@ func TestUploadFileLiteHTTPPullAndPrintfFallback(t *testing.T) {
 		if !bytes.Equal(sh.files["/status/zteplus-lite/ssh/dropbear.xz"], binaryPayload) {
 			t.Fatal("http pull stored mismatched bytes")
 		}
-		if !containsSubstring(sh.seen, "curl -sS --max-time 20") {
-			t.Fatalf("expected curl pull command, got %v", sh.seen)
+		if !containsSubstring(sh.seen, "curl -sS --connect-timeout 3 --max-time 8") {
+			t.Fatalf("expected curl pull command with nested timeout, got %v", sh.seen)
 		}
 	})
 

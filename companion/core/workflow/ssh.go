@@ -201,7 +201,7 @@ func (s *sshStartup) deploy(ctx context.Context, tr Transport, host string) erro
 	if s.qduu {
 		return s.qduuChanges.deployWithOptions(ctx, tr, host, s.chainStockUU)
 	}
-	if _, _, code, err := tr.Run(ctx, "mkdir -p "+SSH32AppDir); err != nil || code != 0 {
+	if _, _, code, err := runIdempotent(ctx, tr, "mkdir -p "+SSH32AppDir, "创建目录 "+SSH32AppDir); err != nil || code != 0 {
 		return fmt.Errorf("无法创建 %s", SSH32AppDir)
 	}
 	return uploadSSH32Wrappers(ctx, tr)
@@ -564,22 +564,9 @@ func setupSSH(ctx context.Context, req Request, deps Deps, opts SetupSSHOptions,
 		// once (without rebooting) before failing.
 		startCmd := "/bin/sh " + SSH32Dir + "/start.sh 2>&1 | " + BusyBox + " tail -n 5"
 		if telnetBootstrapped {
-			if _, _, _, stopErr := write.Run(ctx, stopDropbearBody()); stopErr != nil && ctx.Err() == nil {
-				Emit(emit, StepSSH, TotalSteps, "Telnet 连接中断，正在自动重连", safeErr(stopErr), LevelWarn, 56)
-				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-					write = fresh
-					_, _, _, _ = write.Run(ctx, stopDropbearBody())
-				}
-			}
+			_, _, _, _ = runIdempotent(ctx, write, stopDropbearBody(), "停止旧 Dropbear")
 		}
-		_, _, code, startErr := write.Run(ctx, startCmd)
-		if startErr != nil && telnetBootstrapped && ctx.Err() == nil {
-			Emit(emit, StepSSH, TotalSteps, "启动 SSH 时 Telnet 连接中断，正在自动重连重试", safeErr(startErr), LevelWarn, 57)
-			if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
-				write = fresh
-				_, _, code, startErr = write.Run(ctx, startCmd)
-			}
-		}
+		_, _, code, startErr := runIdempotent(ctx, write, startCmd, "启动 SSH")
 		if startErr != nil {
 			return failWithRollback(startErr)
 		} else if code != 0 {
@@ -817,6 +804,7 @@ func openWriteTransportWithTelnetPassword(ctx context.Context, req Request, deps
 }
 
 func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool, string, error) {
+	profile, knownProfile := resolveReadinessProfile(req, preBackup)
 	// SSH first: it is the preferred transport.
 	if sshTr, sshErr := deps.openSSH(ctx, req); sshErr == nil && sshTr != nil {
 		Emit(emit, StepSSH, TotalSteps, "使用 SSH 传输", "", LevelInfo, 25)
@@ -827,12 +815,18 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 	}
 	// Telnet second: reuse an already-open LAN Telnet (via caller password or
 	// active credentials extracted from config.bin) without rebooting.
-	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit); ok {
-		return tr, true, false, req.TelnetPassword, nil
+	if tr, ok, triedCallerPW, activePW := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit); ok {
+		telReq := req
+		if activePW != "" {
+			telReq.TelnetPassword = activePW
+		}
+		wrapped := newResilientTelnetTransport(tr, telReq, deps, preBackup, profile, knownProfile, emit)
+		return wrapped, true, false, telReq.TelnetPassword, nil
 	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
 			Emit(emit, StepSSH, TotalSteps, "使用 Telnet 传输", "", LevelInfo, 25)
-			return tr, true, false, req.TelnetPassword, nil
+			wrapped := newResilientTelnetTransport(tr, req, deps, preBackup, profile, knownProfile, emit)
+			return wrapped, true, false, req.TelnetPassword, nil
 		}
 	}
 	// Last resort: unlock Telnet through the stock web path, then dial it.
@@ -848,11 +842,14 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 	if result.TelnetPassword != "" {
 		telReq.TelnetPassword = result.TelnetPassword
 	}
-	// After a reboot, BE5100's telnetd often binds TCP/23 early before the auth
-	// backend finishes initializing (closing early connections with EOF/RST for
-	// ~60-90s on stock routers and ~100-150s when ZTEPlus/extra runtime binaries/ssh32 also
-	// unpack on boot). Retry patiently up to ~3 minutes while reporting elapsed
-	// time clearly, stopping immediately on explicit credential rejection.
+	if !knownProfile && result.BackupDir != "" && preBackup == nil {
+		profile, knownProfile = resolveReadinessProfile(req, &BackupResult{Dir: result.BackupDir})
+	}
+	mounts := readinessMountsForProfile(profile, knownProfile)
+	// After a reboot, ZTE telnetd often binds TCP/23 before the auth backend,
+	// cspd config DB, rw JFFS2 mounts, and br0 network finish initializing.
+	// Use state- and latency-driven readiness heartbeats (zero blind delay),
+	// stopping immediately on explicit credential rejection.
 	var (
 		tr     Transport
 		telErr error
@@ -863,21 +860,18 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 	for attempt := 0; attempt < maxTelnetAttempts; attempt++ {
 		tr, telErr = deps.openTelnet(ctx, telReq)
 		if telErr == nil && tr != nil {
-			if _, _, rc, probeErr := tr.Run(ctx, ":"); probeErr == nil && rc == 0 {
+			if probeErr := verifyTelnetReadyHeartbeat(ctx, tr, mounts, postRebootReadinessFastBeats, deps, emit); probeErr == nil {
 				Emit(emit, StepTelnet, TotalSteps, "Telnet 登录成功", "临时管理通道已就绪", LevelInfo, 32)
-				return tr, true, true, telReq.TelnetPassword, nil
+				wrapped := newResilientTelnetTransport(tr, telReq, deps, preBackup, profile, knownProfile, emit)
+				return wrapped, true, true, telReq.TelnetPassword, nil
 			} else {
 				_ = tr.Close()
-				if probeErr != nil {
-					telErr = fmt.Errorf("Telnet 登录后 Shell 未就绪: %w", probeErr)
-					if errors.Is(probeErr, telnet.ErrTimeout) {
-						shellTimeouts++
-						if shellTimeouts >= 2 {
-							break
-						}
+				telErr = fmt.Errorf("Telnet 登录后 Shell 未就绪: %w", probeErr)
+				if errors.Is(probeErr, telnet.ErrTimeout) {
+					shellTimeouts++
+					if shellTimeouts >= 2 {
+						break
 					}
-				} else {
-					telErr = fmt.Errorf("Telnet 登录后 Shell 探针返回 rc=%d", rc)
 				}
 			}
 		}
@@ -903,6 +897,20 @@ func openWriteTransportDetailed(ctx context.Context, req Request, deps Deps, pre
 	return nil, true, true, telReq.TelnetPassword, fmt.Errorf("workflow: Telnet 已开启但超时未就绪（已重试 %d 次）: %v", maxTelnetAttempts, telErr)
 }
 
+func resolveReadinessProfile(req Request, preBackup *BackupResult) (ztecfg.DeviceProfile, bool) {
+	if preBackup != nil && strings.TrimSpace(preBackup.ProfileID) != "" {
+		if p, ok := ztecfg.ProfileByID(preBackup.ProfileID); ok {
+			return p, true
+		}
+	}
+	if !isAutoProfileID(req.ProfileID) {
+		if p, ok := ztecfg.ProfileByID(req.ProfileID); ok {
+			return p, true
+		}
+	}
+	return ztecfg.DeviceProfile{}, false
+}
+
 // reconnectOpenTelnet re-dials an already-open LAN Telnet session without
 // rebooting the router when a long upload/start sequence hits a transient
 // socket abort (for example Android VPN/Doze ECONNABORTED).
@@ -910,7 +918,7 @@ func reconnectOpenTelnet(ctx context.Context, current Transport, req Request, de
 	if current != nil {
 		_ = current.Close()
 	}
-	if tr, ok, triedCallerPW := tryReuseOpenTelnetWithInfo(ctx, req, deps, backup, nil); ok && tr != nil {
+	if tr, ok, triedCallerPW, _ := tryReuseOpenTelnetWithInfo(ctx, req, deps, backup, nil); ok && tr != nil {
 		return tr, true
 	} else if !triedCallerPW && req.TelnetPassword != "" && deps.OpenTelnet != nil {
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
@@ -1266,7 +1274,7 @@ func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, au
 	}
 	dirs := []string{SSH32Dir, SSH32Dir + "/dbd"}
 	for _, dir := range dirs {
-		if _, _, code, err := tr.Run(ctx, "mkdir -p "+dir); err != nil {
+		if _, _, code, err := runIdempotent(ctx, tr, "mkdir -p "+dir, "创建目录 "+dir); err != nil {
 			return err
 		} else if code != 0 {
 			return fmt.Errorf("workflow: 无法创建 %s（rc=%d）", dir, code)
@@ -1287,9 +1295,9 @@ func uploadSSH32Tree(ctx context.Context, tr Transport, files []dropbearFile, au
 	if err := tr.UploadBytes(ctx, authPath, authData, 0o600); err != nil {
 		return fmt.Errorf("workflow: 写入 authorized_keys 失败: %w", err)
 	}
-	if _, _, code, err := tr.Run(ctx, fmt.Sprintf(
+	if _, _, code, err := runIdempotent(ctx, tr, fmt.Sprintf(
 		"ln -sf dropbear %s/dropbearkey; chmod 0700 %s %s/dbd; chmod 0600 %s/dbd/authorized_keys; chmod 0755 %s/dropbear %s/*.sh",
-		SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir)); err != nil || code != 0 {
+		SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir, SSH32Dir), "设置 ssh32 权限"); err != nil || code != 0 {
 		return fmt.Errorf("workflow: 设置 ssh32 权限失败")
 	}
 	return nil

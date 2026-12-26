@@ -255,17 +255,17 @@ func emitRebootWaitProgress(emit ProgressFunc, startPct, endPct int) func(string
 // avoiding a disruptive config.bin upload and reboot.
 // Passwords are never logged or emitted.
 func tryReuseOpenTelnet(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool) {
-	tr, ok, _ := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit)
+	tr, ok, _, _ := tryReuseOpenTelnetWithInfo(ctx, req, deps, preBackup, emit)
 	return tr, ok
 }
 
-func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool) {
+func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, preBackup *BackupResult, emit ProgressFunc) (Transport, bool, bool, string) {
 	if deps.OpenTelnet == nil {
-		return nil, false, false
+		return nil, false, false, ""
 	}
 	host := req.HostOrDefault()
 	if !deps.probe(ctx, host, TelnetPort, 1200*time.Millisecond) {
-		return nil, false, false
+		return nil, false, false, ""
 	}
 
 	triedCallerPW := false
@@ -273,13 +273,13 @@ func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, pre
 		triedCallerPW = true
 		if tr, err := deps.openTelnet(ctx, req); err == nil && tr != nil {
 			Emit(emit, StepTelnet, TotalSteps, "已直连现有 LAN Telnet（免重启）", host, LevelInfo, 25)
-			return tr, true, true
+			return tr, true, true, req.TelnetPassword
 		}
 	}
 
 	profile, err := resolveProfile(req.ProfileID)
 	if err != nil {
-		return nil, false, triedCallerPW
+		return nil, false, triedCallerPW, ""
 	}
 
 	var password string
@@ -309,16 +309,16 @@ func tryReuseOpenTelnetWithInfo(ctx context.Context, req Request, deps Deps, pre
 	}
 
 	if password == "" || (triedCallerPW && password == req.TelnetPassword) {
-		return nil, false, triedCallerPW
+		return nil, false, triedCallerPW, ""
 	}
 
 	telReq := req
 	telReq.TelnetPassword = password
 	if tr, err := deps.openTelnet(ctx, telReq); err == nil && tr != nil {
 		Emit(emit, StepTelnet, TotalSteps, "已直连现有 LAN Telnet（免重启）", host, LevelInfo, 25)
-		return tr, true, triedCallerPW
+		return tr, true, triedCallerPW, password
 	}
-	return nil, false, triedCallerPW
+	return nil, false, triedCallerPW, ""
 }
 
 // setTelnetOverSSH applies the same field set the config.bin path would.
